@@ -2,11 +2,11 @@
 
 ## Contexto
 
-Este projeto implementa uma solução para o problema descrito no desafio técnico:
+Este projeto implementa uma solução para o problema proposto no desafio técnico:
 
 > Usuários estão sendo deslogados aleatoriamente durante o processo de renovação da sessão.
 
-O desafio permite mockar o Supabase/GoTrue. Como não há acesso ao ambiente de produção, a investigação foi conduzida em um ambiente controlado utilizando um simulador do comportamento relevante do GoTrue.
+Como o desafio permite mockar o Supabase/GoTrue e não há acesso ao ambiente de produção, toda a investigação foi conduzida em um ambiente controlado utilizando um simulador do comportamento relevante do GoTrue.
 
 ---
 
@@ -18,28 +18,28 @@ Investigar a hipótese apresentada no desafio:
 
 A solução deveria:
 
-- reproduzir o problema;
-- implementar uma estratégia de sincronização;
+- reproduzir o comportamento observado;
+- implementar uma estratégia para evitar concorrência durante o refresh;
 - validar corretamente JWTs;
-- disponibilizar informações suficientes para diagnóstico através de logs;
+- fornecer logs suficientes para diagnosticar problemas;
 - possuir testes automatizados.
 
 ---
 
 # Investigação
 
-Antes de implementar qualquer correção, foi construída uma reprodução mínima do problema.
+Antes de implementar qualquer correção, preferi reproduzir a hipótese proposta pelo desafio.
 
-Em vez de depender do Supabase, foi criado um simulador contendo apenas os comportamentos relevantes para esta investigação:
+Para isso, criei um simulador do GoTrue contendo apenas os comportamentos necessários para esta investigação:
 
 - Refresh Token Rotation (refresh tokens de uso único);
 - emissão de um novo par de tokens após o refresh;
 - janela de reutilização configurável (`reuseInterval`);
 - emissão de JWTs assinados para validação pelo `JwtGuard`.
 
-O objetivo do simulador não é reproduzir toda a implementação do GoTrue, apenas os comportamentos necessários para validar a hipótese proposta no desafio.
+O objetivo do simulador não é reproduzir toda a implementação do GoTrue, mas apenas o comportamento necessário para validar a hipótese em um ambiente controlado.
 
-Durante a investigação também foi consultada a documentação oficial do Supabase Auth e parte do código-fonte do GoTrue para entender como o serviço trata refresh token rotation e reutilização de refresh tokens.
+Durante essa etapa também consultei a documentação oficial do Supabase Auth e parte do código-fonte do GoTrue para entender como o serviço trata refresh token rotation e reutilização de refresh tokens.
 
 ---
 
@@ -62,7 +62,7 @@ Request B
           +--> refresh_token_already_used
 ```
 
-Resultado:
+Resultado observado:
 
 - a primeira requisição renova a sessão;
 - a segunda reutiliza um refresh token já consumido;
@@ -72,9 +72,18 @@ Resultado:
 
 # Solução
 
-A solução foi implementada utilizando **Redis Distributed Lock**.
+Após reproduzir a hipótese, comparei três estratégias:
 
-Fluxo simplificado:
+- Single Flight
+- Redis Distributed Lock
+- Reuse Window
+
+Optei por **Redis Distributed Lock** por dois motivos:
+
+- continua funcionando corretamente em ambientes com múltiplas instâncias;
+- está alinhado ao contexto da vaga, que enfatiza Redis e sistemas distribuídos.
+
+A estratégia adotada foi:
 
 ```text
                 REFRESH_TOKEN_1
@@ -102,18 +111,18 @@ Fluxo simplificado:
        │                     │
  libera lock                 │
                              ▼
-                 consulta resultado
+               consulta resultado
                     no cache
                              │
                  ACCESS_TOKEN_2
                  REFRESH_TOKEN_2
 ```
 
-Com essa estratégia:
+Dessa forma:
 
 - apenas uma requisição realiza o refresh;
 - as demais reutilizam exatamente o mesmo resultado;
-- nenhuma requisição concorrente reutiliza um refresh token já consumido.
+- nenhuma chamada concorrente reutiliza um refresh token já consumido.
 
 ---
 
@@ -121,17 +130,9 @@ Com essa estratégia:
 
 ## Redis Distributed Lock
 
-As seguintes estratégias foram consideradas:
+Foi escolhido para serializar o acesso ao refresh token mesmo em cenários com múltiplas instâncias da aplicação.
 
-- Single Flight
-- Redis Distributed Lock
-- Reuse Window
-
-Foi escolhido **Redis Distributed Lock** porque:
-
-- funciona corretamente em ambientes com múltiplas instâncias;
-- está alinhado ao contexto da vaga (Redis e sistemas distribuídos);
-- elimina chamadas concorrentes ao provedor de autenticação.
+Embora Single Flight resolva bem ambientes de uma única instância, Redis Lock continua correto mesmo com escalabilidade horizontal.
 
 ---
 
@@ -141,26 +142,25 @@ O lock sozinho não resolve completamente o problema.
 
 Após concluir o refresh, o resultado é armazenado temporariamente para que requisições concorrentes reutilizem exatamente o mesmo par de tokens.
 
+Isso evita chamadas duplicadas ao GoTrue.
+
 ---
 
 ## Releitura do cache
 
-Após adquirir o lock é realizada uma nova consulta ao cache.
+Depois de adquirir o lock é realizada uma nova consulta ao cache.
 
-Essa etapa elimina uma janela de corrida entre:
-
-- verificar o cache;
-- adquirir o lock.
+Essa etapa elimina uma pequena janela de corrida onde outra requisição poderia concluir o refresh entre a primeira leitura do cache e a aquisição do lock.
 
 ---
 
 ## TTL do lock
 
-O lock possui um tempo de expiração para evitar deadlocks caso o processo seja encerrado antes de liberar o lock.
+O lock possui tempo de expiração para evitar locks órfãos caso o processo seja encerrado antes de liberar o lock.
 
 Na execução normal o lock é removido imediatamente após o refresh.
 
-O TTL atua apenas como mecanismo de segurança para evitar locks órfãos.
+O TTL atua apenas como mecanismo de segurança para recuperação em caso de falha.
 
 ---
 
@@ -173,7 +173,7 @@ O `JwtGuard` valida:
 - issuer;
 - tolerância configurável para **clock skew**.
 
-A tolerância evita rejeições indevidas em ambientes distribuídos onde pequenas diferenças de relógio entre servidores podem ocorrer.
+A tolerância evita rejeições indevidas em ambientes distribuídos onde pequenos desvios de relógio podem ocorrer entre servidores.
 
 ---
 
@@ -181,13 +181,13 @@ A tolerância evita rejeições indevidas em ambientes distribuídos onde pequen
 
 Foram adicionados logs estruturados para facilitar a investigação de problemas relacionados à autenticação.
 
-Eventos registrados incluem:
+Os principais eventos registrados são:
 
 - refresh iniciado;
 - refresh concluído com sucesso;
 - cache hit;
-- cache hit após lock;
-- timeout de lock;
+- cache hit após aquisição do lock;
+- timeout ao adquirir lock;
 - erro durante refresh;
 - JWT rejeitado;
 - requisições Unauthorized.
@@ -196,7 +196,7 @@ Eventos registrados incluem:
 
 # Testes
 
-Os testes estão divididos em três grupos.
+Os testes foram organizados em três grupos.
 
 ## Parte 1 — Reprodução da hipótese
 
@@ -212,7 +212,7 @@ Valida:
 
 Valida:
 
-- duas requisições concorrentes recebem a mesma sessão;
+- duas requisições concorrentes recebem exatamente a mesma sessão;
 - apenas uma chamada chega ao GoTrue Simulator;
 - isolamento entre sessões distintas;
 - tratamento de refresh token inválido.
@@ -228,6 +228,8 @@ Valida:
 - clock skew;
 - assinatura inválida.
 
+Ao todo são **12 testes automatizados**, cobrindo reprodução da hipótese, mitigação e validação de autenticação.
+
 ---
 
 # Limitações
@@ -242,7 +244,7 @@ Também não foram implementadas estratégias mais avançadas como:
 - Redlock;
 - recuperação após falhas entre o provedor de autenticação e o cache.
 
-Essas melhorias seriam evoluções naturais para um ambiente de produção.
+Essas seriam evoluções naturais para um ambiente de produção.
 
 ---
 
@@ -260,9 +262,13 @@ Inicie a aplicação:
 npm run start:dev
 ```
 
-> **Requer Redis rodando localmente** (`localhost:6379`). Sem Redis, a aplicação sobe normalmente mas `POST /auth/refresh` retorna 503.
+> **É necessário ter um Redis disponível em `localhost:6379`.**
 >
-> Para subir rapidamente: `docker run -p 6379:6379 redis:alpine`
+> Exemplo:
+>
+> ```bash
+> docker run --rm -p 6379:6379 redis:alpine
+> ```
 
 ---
 
@@ -272,7 +278,7 @@ npm run start:dev
 npm test
 ```
 
-> Os testes usam `ioredis-mock` e **não requerem Redis** nem nenhum serviço externo.
+Os testes utilizam `ioredis-mock`, portanto **não dependem de Redis nem de serviços externos**.
 
 ---
 
@@ -300,16 +306,29 @@ test/
 
 ---
 
-# Considerações finais
+# Conclusão
 
-O foco desta implementação não foi reproduzir integralmente o GoTrue, mas investigar a hipótese apresentada no desafio, reproduzir o comportamento em um ambiente controlado e implementar uma estratégia de sincronização que elimine a invalidação indevida da sessão.
+O objetivo deste projeto não foi reproduzir integralmente o comportamento do GoTrue, mas investigar a hipótese apresentada no desafio, reproduzi-la em um ambiente controlado e implementar uma estratégia de sincronização capaz de evitar invalidações indevidas de sessão.
 
-Durante a implementação foram avaliadas diferentes alternativas de sincronização, optando por Redis Distributed Lock por sua aderência ao contexto da vaga e por continuar correta em cenários de escalabilidade horizontal.
+Durante a implementação procurei manter o simulador simples, separar claramente a responsabilidade entre o simulador e a camada de autenticação da aplicação e justificar cada decisão de arquitetura tomada.
 
+---
 
-# Referências
+## Limitações
 
-- [Supabase Auth – Sessions](https://supabase.com/docs/guides/auth/sessions)
-- [Supabase Auth (GoTrue) – Código-fonte](https://github.com/supabase/auth)
-- [NestJS Authentication](https://docs.nestjs.com/security/authentication)
-- [Redis Distributed Locks (Redlock)](https://redis.io/docs/latest/develop/use/patterns/distributed-locks/)
+Esta implementação prioriza simplicidade e clareza para reproduzir e resolver a hipótese proposta no desafio.
+
+Em um ambiente de produção, melhorias como lock renewal, métricas, tracing distribuído e estratégias mais avançadas de recuperação poderiam ser consideradas conforme os requisitos do sistema.
+
+# Referências consultadas
+
+Durante a investigação foram consultadas as seguintes referências:
+
+- Supabase Auth – Sessions  
+  https://supabase.com/docs/guides/auth/sessions
+
+- Supabase Auth (GoTrue) – Código-fonte  
+  https://github.com/supabase/auth
+
+- NestJS Authentication  
+  https://docs.nestjs.com/security/authentication
