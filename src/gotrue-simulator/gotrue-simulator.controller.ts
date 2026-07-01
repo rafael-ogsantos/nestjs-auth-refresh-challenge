@@ -11,7 +11,7 @@ class RefreshBody {
  * Mirrors the real GoTrue POST /token surface.
  */
 @Controller('mock')
-export class GoTrueMockController {
+export class GoTrueSimulatorController {
   constructor(private readonly simulator: GoTrueSimulator) {}
 
   @Post('token')

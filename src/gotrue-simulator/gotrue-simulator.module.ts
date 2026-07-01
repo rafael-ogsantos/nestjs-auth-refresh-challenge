@@ -1,10 +1,10 @@
 import { Module } from '@nestjs/common';
 import { GoTrueSimulator } from './gotrue-simulator.service';
-import { GoTrueMockController } from './gotrue-mock.controller';
+import { GoTrueSimulatorController } from './gotrue-simulator.controller';
 
 @Module({
-  controllers: [GoTrueMockController],
+  controllers: [GoTrueSimulatorController],
   providers: [GoTrueSimulator],
   exports: [GoTrueSimulator],
 })
-export class GoTrueMockModule {}
+export class GoTrueSimulatorModule {}

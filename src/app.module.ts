@@ -1,5 +1,5 @@
 import { Module } from '@nestjs/common';
-import { GoTrueMockModule } from './gotrue-mock/gotrue-mock.module';
+import { AuthModule } from './auth/auth.module';
 
-@Module({ imports: [GoTrueMockModule] })
+@Module({ imports: [AuthModule] })
 export class AppModule {}
